@@ -8,7 +8,15 @@ when ODIN_OS == .Windows {
 	LIB :: #config(POSTGRES_LIB, "system:pq")
 }
 
-foreign import pq { LIB }
+when ODIN_OS == .Darwin && ODIN_ARCH == .arm64 {
+	@(extra_linker_flags="-L/opt/homebrew/opt/libpq/lib")
+	foreign import pq { LIB }
+} else when ODIN_OS == .Darwin && ODIN_ARCH == .amd64 {
+	@(extra_linker_flags="-L/usr/local/opt/libpq/lib")
+	foreign import pq { LIB }
+} else {
+	foreign import pq { LIB }
+}
 
 // An opaque handle to a connection. 
 Conn :: distinct rawptr
@@ -32,7 +40,67 @@ INVALID_OID: OID: 0
 Encoding :: distinct i32
 ENCODING_ERROR: Encoding: -1
 
+// Maximum number of query parameters allowed by the PostgreSQL wire protocol.
+QUERY_PARAM_MAX_LIMIT :: 65535
+
+// Native socket type used by `OAuth_Bearer_Request.async`.
+when ODIN_OS == .Windows {
+	Sock_Type :: uintptr
+} else {
+	Sock_Type :: i32
+}
+
 SSL_Key_Pass_Hook :: #type proc "c" (buf: [^]byte, size: i32, conn: Conn) -> i32
+
+Thread_Lock :: #type proc "c" (acquire: b32)
+
+Auth_Data :: enum i32 {
+	// User must visit a device-authorization URL (`Prompt_OAuth_Device`).
+	Prompt_OAuth_Device,
+	// Server requests an OAuth Bearer token (`OAuth_Bearer_Request`; V2 is preferred).
+	OAuth_Bearer_Token,
+	// Newest API for OAuth Bearer tokens (`OAuth_Bearer_Request_V2`).
+	OAuth_Bearer_Token_V2,
+}
+
+Prompt_OAuth_Device :: struct {
+	// Verification URI to visit.
+	verification_uri:          cstring,
+	// User code to enter.
+	user_code:                 cstring,
+	// Optional combination of URI and code, or nil.
+	verification_uri_complete: cstring,
+	// Seconds until user code expires.
+	expires_in:                i32,
+}
+
+OAuth_Bearer_Async_Proc :: #type proc "c" (conn: Conn, request: ^OAuth_Bearer_Request, altsock: ^Sock_Type) -> Polling_Status
+OAuth_Bearer_Cleanup_Proc :: #type proc "c" (conn: Conn, request: ^OAuth_Bearer_Request)
+
+OAuth_Bearer_Request :: struct {
+	// OIDC discovery URI (hook input).
+	openid_configuration: cstring,
+	// Required scope(s), or nil (hook input).
+	scope:                cstring,
+	// Optional callback implementing a custom asynchronous OAuth flow.
+	async:                OAuth_Bearer_Async_Proc,
+	// Callback to clean up custom allocations (`token`, `user`, and `error` for V2).
+	cleanup:              OAuth_Bearer_Cleanup_Proc,
+	// Bearer token contents set by the hook once the flow completes.
+	token:                cstring,
+	// Hook-defined state pointer preserved across `async` calls.
+	user:                 rawptr,
+}
+
+OAuth_Bearer_Request_V2 :: struct {
+	using v1: OAuth_Bearer_Request,
+	// The issuer identifier (RFC 9207) in use, derived from `oauth_issuer` (hook input).
+	issuer:   cstring,
+	// Optional hook-defined error message included in `error_message` when the flow fails.
+	error:    cstring,
+}
+
+Auth_Data_Hook :: #type proc "c" (type: Auth_Data, conn: Conn, data: rawptr) -> i32
 
 // Called when a notice is retrieved from the server or generated internally by libpq.
 // It is passed a `Result` in the state of `Non_Fatal_Error`. (This allows the receiver to extract
@@ -57,6 +125,13 @@ Polling_Status :: enum i32 {
 	Reading,
 	Writing,
 	Ok,
+	// Note: PGRES_POLLING_ACTIVE (4) is unused in libpq and intentionally omitted.
+}
+
+Socket_Poll_Result :: enum i32 {
+	Error   = -1,
+	Timeout = 0,
+	Ready   = 1,
 }
 
 Connection_Status :: enum i32 {
@@ -91,6 +166,8 @@ Connection_Status :: enum i32 {
 	Check_Standby,
 	// Waiting for connection attempt to be started.
 	Allocated,
+	// Authentication is in progress with some external system (e.g. OAuth).
+	Authenticating,
 }
 
 Ping :: enum i32 {
@@ -173,7 +250,7 @@ Field_Code :: enum i32 {
 	Severity_Non_Localized = 'V',
 	// The code identifies the type of error that has occurred; it can be used by front-end applications
 	// to perform specific operations (such as error handling) in response to a particular database error.
-	// For a list of possible codes, see [[Appendix A; https://www.postgresql.org/docs/17/errcodes-appendix.html ]].
+	// For a list of possible codes, see [[Appendix A; https://www.postgresql.org/docs/19/errcodes-appendix.html ]].
 	// This field is not localizable, and is always present.
 	SQL_State = 'C',
 	// The primary human-readable error message (typically one line). Always present.
@@ -429,7 +506,7 @@ Event_Result_Destroy :: struct {
 
 @(link_prefix="PQ")
 foreign pq {
-/*----- [[Database Connection Control Functions; https://www.postgresql.org/docs/17/libpq-connect.html ]] -----*/
+/*----- [[Database Connection Control Functions; https://www.postgresql.org/docs/19/libpq-connect.html ]] -----*/
 
 	// Makes a new connection to the database server.
 	// 
@@ -442,7 +519,7 @@ foreign pq {
 	// The passed arrays can be empty to use all default parameters, or can contain one or more parameter settings. They should be matched in length.
 	// Processing will stop with the last non-nil element of the `keywords` array.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTDBPARAMS ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNECTDBPARAMS ]]
 	@(link_name="PQconnectdbParams")
 	connectdb_params :: proc(keywords: [^]cstring, values: [^]cstring, expand_dbname: b32) -> Conn ---
 
@@ -477,19 +554,19 @@ foreign pq {
 	
 	// Makes a connection to the database server in a nonblocking manner.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
 	@(link_name="PQconnectStartParams")
 	connect_start_params :: proc(keywords: [^]cstring, values: [^]cstring, expand_dbname: b32) -> Conn ---
 
 	// Makes a connection to the database server in a nonblocking manner.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
 	@(link_name="PQconnectStart")
 	connect_start :: proc(conninfo: cstring) -> Conn ---
 
 	// Poll the connection status after one of the 2 functions above succeeds.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS ]]
 	@(link_name="PQconnectPoll")
 	connect_poll :: proc(conn: Conn) -> Polling_Status ---
 
@@ -498,7 +575,7 @@ foreign pq {
 	// NOTE: After processing the options array, free it by passing it to `conninfoFree`. If that is not done,
 	// a small amount of memory is leaked for each call to `conndefaults`.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNDEFAULTS ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNDEFAULTS ]]
 	@(link_name="PQconndefaults")
 	conn_defaults  :: proc() -> [^]Conninfo_Option ---
 
@@ -513,9 +590,13 @@ foreign pq {
 	// some memory is leaked for each callto `conninfoParse`. Conversely, if an error occurs and `errmsg` is not nil,
 	// be sure to free the error string using `freemem`.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNINFOPARSE ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQCONNINFOPARSE ]]
 	@(link_name="PQconninfoParse")
 	conninfo_parse :: proc(conninfo: cstring, errmsg: ^cstring = nil) -> [^]Conninfo_Option ---
+
+	// Returns the connection options used by a live connection.
+	// Free the returned array with `conninfo_free`.
+	conninfo :: proc(conn: Conn) -> [^]Conninfo_Option ---
 	
 	// Closes the connection to the server. Also frees memory used by the `Conn` object.
 	//
@@ -532,7 +613,7 @@ foreign pq {
 	
 	// Resets the communication channel to the server, in a nonblocking manner.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQRESETSTART ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQRESETSTART ]]
 	@(link_name="PQresetStart")
 	reset_start :: proc(conn: Conn) -> b32 ---
 
@@ -550,16 +631,31 @@ foreign pq {
 	@(link_name="PQping")
 	ping :: proc(conninfo: cstring) -> Ping ---
 	
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQSETSSLKEYPASSHOOK-OPENSSL ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQSETSSLKEYPASSHOOK-OPENSSL ]]
 	@(link_name="PQsetSSLKeyPassHook_OpenSSL")
 	set_ssl_key_pass_hook :: proc(hook: SSL_Key_Pass_Hook) ---
 	
-	// [[More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQGETSSLKEYPASSHOOK-OPENSSL ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQGETSSLKEYPASSHOOK-OPENSSL ]]
 	@(link_name="PQgetSSLKeyPassHook_OpenSSL")
 	ssl_key_pass_hook :: proc() -> SSL_Key_Pass_Hook ---
 
+	@(link_name="PQdefaultSSLKeyPassHook_OpenSSL")
+	default_ssl_key_pass_hook :: proc(buf: [^]byte, size: i32, conn: Conn) -> i32 ---
 
-/*----- [[Connection State Functions; https://www.postgresql.org/docs/17/libpq-status.html ]] -----*/
+	// Sets the custom AuthData hook (used for OAuth authentication flows).
+	@(link_name="PQsetAuthDataHook")
+	set_auth_data_hook :: proc(hook: Auth_Data_Hook) ---
+
+	// Returns the currently registered AuthData hook.
+	@(link_name="PQgetAuthDataHook")
+	get_auth_data_hook :: proc() -> Auth_Data_Hook ---
+
+	// Invokes libpq's default AuthData hook implementation.
+	@(link_name="PQdefaultAuthDataHook")
+	default_auth_data_hook :: proc(type: Auth_Data, conn: Conn, data: rawptr) -> i32 ---
+
+
+/*----- [[Connection State Functions; https://www.postgresql.org/docs/19/libpq-status.html ]] -----*/
 
 	// Returns the database name of the connection.
 	db       :: proc(conn: Conn) -> cstring ---
@@ -580,7 +676,7 @@ foreign pq {
 
 	// Returns the status of the connection.
 	//
-	// [[More Info; https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQSTATUS ]]
+	// [[More Info; https://www.postgresql.org/docs/19/libpq-status.html#LIBPQ-PQSTATUS ]]
 	status  :: proc(conn: Conn) -> Connection_Status ---
 	
 	// Returns the current in-transaction status of the server.
@@ -591,19 +687,24 @@ foreign pq {
 	
 	// Looks up a current parameter setting of the server.
 	//
-	// [[More Info; https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQPARAMETERSTATUS ]]
-	@(link_name="PQparamterStatus")
+	// [[More Info; https://www.postgresql.org/docs/19/libpq-status.html#LIBPQ-PQPARAMETERSTATUS ]]
+	@(link_name="PQparameterStatus")
 	parameter_status :: proc(conn: Conn, param: cstring) -> cstring ---
 	
-	// Interrogates the frontend/backend protocol being used.
+	// Interrogates the frontend/backend protocol being used (major version only).
 	//
-	// [[More Info; https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQPROTOCOLVERSION ]]
+	// [[More Info; https://www.postgresql.org/docs/19/libpq-status.html#LIBPQ-PQPROTOCOLVERSION ]]
 	@(link_name="PQprotocolVersion")
 	protocol_version :: proc(conn: Conn) -> i32 ---
 
+	// Returns the full frontend/backend protocol version number, including minor version
+	// (major * 10000 + minor, e.g. 30000 for 3.0 or 30002 for 3.2).
+	@(link_name="PQfullProtocolVersion")
+	full_protocol_version :: proc(conn: Conn) -> i32 ---
+
 	// Returns an integer representing the backend version.
 	//
-	// [[More Info; https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQSERVERVERSION ]]
+	// [[More Info; https://www.postgresql.org/docs/19/libpq-status.html#LIBPQ-PQSERVERVERSION ]]
 	@(link_name="PQserverVersion")
 	server_version :: proc(conn: Conn) -> i32 ---
 	
@@ -639,13 +740,29 @@ foreign pq {
 	@(link_name="PQconnectionUsedGSSAPI")
 	connection_used_gssapi :: proc(conn: Conn) -> b32 ---
 
+	// Returns true if GSSAPI encryption is in use on the connection.
+	@(link_name="PQgssEncInUse")
+	gss_enc_in_use :: proc(conn: Conn) -> b32 ---
+
+	// Returns the GSSAPI context if GSSAPI is in use, or nil.
+	@(link_name="PQgetgssctx")
+	get_gss_ctx :: proc(conn: Conn) -> rawptr ---
+
 	// Returns true if the connection uses SSL.	
 	@(link_name="PQsslInUse")
 	ssl_in_use :: proc(conn: Conn) -> b32 ---
+
+	// Tells libpq whether it needs to initialize OpenSSL.
+	@(link_name="PQinitSSL")
+	init_ssl :: proc(do_init: b32) ---
+
+	// Tells libpq whether it needs to initialize OpenSSL SSL and/or crypto libraries.
+	@(link_name="PQinitOpenSSL")
+	init_openssl :: proc(do_ssl: b32, do_crypto: b32) ---
 	
 	// Returns SSL-related information about the connection.
 	//
-	// [[The list of available attributes; https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQSSLATTRIBUTE ]]
+	// [[The list of available attributes; https://www.postgresql.org/docs/19/libpq-status.html#LIBPQ-PQSSLATTRIBUTE ]]
 	@(link_name="PQsslAttribute")
 	ssl_attribute :: proc(conn: Conn, attribute_name: cstring) -> cstring ---
 	
@@ -661,7 +778,7 @@ foreign pq {
 	ssl_struct :: proc(conn: Conn, name: cstring) -> rawptr ---
 
 
-/*----- [[Command Execution Functions; https://www.postgresql.org/docs/17/libpq-exec.html ]] -----*/
+/*----- [[Command Execution Functions; https://www.postgresql.org/docs/19/libpq-exec.html ]] -----*/
 	
 	// Submits a command to the server and waits for the result.
 	//
@@ -828,11 +945,11 @@ foreign pq {
 	
 	// Returns a reformatted error message associated with a `Result` object.
 	//
-	// NOTE: The caller must free the returned string.
+	// NOTE: The caller must free the returned string with `free_mem`.
 	//
-	// [[More info; https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-PQRESULTVERBOSEERRORMESSAGE ]]
+	// [[More info; https://www.postgresql.org/docs/19/libpq-exec.html#LIBPQ-PQRESULTVERBOSEERRORMESSAGE ]]
 	@(link_name="PQresultVerboseErrorMessage")
-	result_verbose_error_message :: proc(res: Result) -> cstring ---
+	result_verbose_error_message :: proc(res: Result, verbosity: Verbosity, show_context: Context_Visibility) -> cstring ---
 	
 	// Returns an individual field of an error report.
 	//
@@ -849,7 +966,7 @@ foreign pq {
 	clear :: proc(res: Result) ---
 
 
-/*----- [[Retrieving Query Result Information; https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-EXEC-SELECT-INFO ]] -----*/
+/*----- [[Retrieving Query Result Information; https://www.postgresql.org/docs/19/libpq-exec.html#LIBPQ-EXEC-SELECT-INFO ]] -----*/
 	
 	// Returns the number of rows (tuples) in the query result.
 	// Because it returns an integer result, large result sets might overflow the return value.
@@ -859,6 +976,10 @@ foreign pq {
 	// Returns the number of columns (fields) in each row of the query result.
 	@(link_name="PQnfields")
 	n_fields :: proc(res: Result) -> i32 ---
+
+	// Returns true if the `Result` contains binary data, false if it contains text data.
+	@(link_name="PQbinaryTuples")
+	binary_tuples :: proc(res: Result) -> b32 ---
 	
 	// Returns the column name associated with the given column number. Column numbers start at 0.
 	// The caller should not free the result directly. It will be freed when the associated `Result` is
@@ -960,7 +1081,7 @@ foreign pq {
 	print :: proc(fout: ^c.FILE, res: Result, po: ^Print_Opt) ---
 
 
-/*----- [[Retrieving Other Result Information; https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-EXEC-NONSELECT ]] -----*/
+/*----- [[Retrieving Other Result Information; https://www.postgresql.org/docs/19/libpq-exec.html#LIBPQ-EXEC-NONSELECT ]] -----*/
 	
 	// Returns the command status tag from the SQL command that generated the `Result`.
 	//
@@ -987,7 +1108,7 @@ foreign pq {
 	oid_value :: proc(res: Result) -> OID ---
 
 
-/*----- [[Escaping Strings for Inclusion in SQL Commands; https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-EXEC-ESCAPE-STRING ]] -----*/
+/*----- [[Escaping Strings for Inclusion in SQL Commands; https://www.postgresql.org/docs/19/libpq-exec.html#LIBPQ-EXEC-ESCAPE-STRING ]] -----*/
 	
 	// Escapes a string for use within an SQL command. This is useful when inserting data values as literal constants in SQL commands.
 	// Certain characters (such as qoutes or backslashes) must be escaped to prevent them from being interpreted specially by the SQL parser.
@@ -1062,7 +1183,7 @@ foreign pq {
 	unescape_bytea :: proc(from: cstring, to_length: ^uint) -> [^]byte ---
 
 
-/*----- [[Asynchronous Command Processing; https://www.postgresql.org/docs/17/libpq-async.html ]] -----*/
+/*----- [[Asynchronous Command Processing; https://www.postgresql.org/docs/19/libpq-async.html ]] -----*/
 
 	// A typical application using these function will have a main loop that uses `select` or `poll` to wait for all
 	// the conditions that it must respond to. One of the conditions will be input available from the server, which
@@ -1233,7 +1354,7 @@ foreign pq {
 	flush :: proc(conn: Conn) -> Flush_Result ---
 
 
-/*----- [[Pipeline Mode; https://www.postgresql.org/docs/17/libpq-pipeline-mode.html ]] -----*/
+/*----- [[Pipeline Mode; https://www.postgresql.org/docs/19/libpq-pipeline-mode.html ]] -----*/
 	
 	// Returns the current pipeline mode status of the connection.
 	@(link_name="PQpipelineStatus")
@@ -1277,7 +1398,7 @@ foreign pq {
 	send_pipeline_sync :: proc(conn: Conn) -> b32 ---
 
 
-/*----- [[Retrieving Query Results Row-by-Row; https://www.postgresql.org/docs/17/libpq-single-row-mode.html ]] -----*/
+/*----- [[Retrieving Query Results Row-by-Row; https://www.postgresql.org/docs/19/libpq-single-row-mode.html ]] -----*/
 
 	// Ordinarily, libpq collects an SQL command's entire result and returns it to the application as a
 	// single result. This can be unworkable for commands that return a large number of rows.
@@ -1304,14 +1425,14 @@ foreign pq {
 	// activates chunked mode for the current query and returns `true`. Otherwise the mode stays unchanged
 	// and the function returns `false`. In any case, the mode reverts to normal after completion of the
 	// current query.
-	@(link_name="PQsetChunkedRowMode")
+	@(link_name="PQsetChunkedRowsMode")
 	set_chunked_rows_mode :: proc(conn: Conn, chunk_size: i32) -> b32 ---
 
 
-/*----- [[Cancelling Queries in Progress; https://www.postgresql.org/docs/17/libpq-cancel.html ]] -----*/
+/*----- [[Cancelling Queries in Progress; https://www.postgresql.org/docs/19/libpq-cancel.html ]] -----*/
 
 	// Creates a Cancel_Conn that's used to cancel a query on the given Conn.
-	@(link_name="PGcancelConn")
+	@(link_name="PQcancelCreate")
 	cancel_create :: proc(conn: Conn) -> Cancel_Conn ---
 
 	// Requests that the server abandons processing of the current command in a non-blocking manner.
@@ -1367,14 +1488,14 @@ foreign pq {
 	cancel :: proc(cancel: Cancel, errbuf: [^]byte, errbuf_size: i32) -> b32 ---
 
 
-/*----- [[Asynchronous Notification; https://www.postgresql.org/docs/17/libpq-notify.html ]] -----*/
+/*----- [[Asynchronous Notification; https://www.postgresql.org/docs/19/libpq-notify.html ]] -----*/
 	
 	// Returns the next notification from a list of unhandled notification messages received from
 	// the server.
 	notifies :: proc(conn: Conn) -> ^Notify ---
 
 
-/*----- [[Functions Associated with the `COPY` Command; https://www.postgresql.org/docs/17/libpq-copy.html ]] -----*/
+/*----- [[Functions Associated with the `COPY` Command; https://www.postgresql.org/docs/19/libpq-copy.html ]] -----*/
 	
 	// Sends data to the server during `COPY_IN` state.
 	@(link_name="PQputCopyData")
@@ -1411,7 +1532,7 @@ foreign pq {
 	get_copy_data :: proc(conn: Conn, buffer: ^[^]byte, async: b32) -> Get_Copy_Result ---
 
 
-/*----- [[Control Functions; https://www.postgresql.org/docs/17/libpq-control.html ]] -----*/
+/*----- [[Control Functions; https://www.postgresql.org/docs/19/libpq-control.html ]] -----*/
 	
 	// Returns the client encoding.
 	//
@@ -1423,6 +1544,27 @@ foreign pq {
 	// Converts an encoding ID to a string name.
 	@(link_name="pg_encoding_to_char")
 	encoding_to_char :: proc(enc: Encoding) -> cstring ---
+
+	// Converts an encoding name to an encoding ID (or `ENCODING_ERROR`).
+	@(link_name="pg_char_to_encoding")
+	char_to_encoding :: proc(name: cstring) -> Encoding ---
+
+	// Returns non-zero if the encoding ID is valid as a server encoding.
+	@(link_name="pg_valid_server_encoding_id")
+	valid_server_encoding_id :: proc(enc: Encoding) -> b32 ---
+
+	// Returns the encoding ID from the `PGCLIENTENCODING` environment variable.
+	env2encoding :: proc() -> Encoding ---
+
+	// Determines the byte length of the multibyte encoded character at `s`.
+	mblen :: proc(s: cstring, encoding: Encoding) -> i32 ---
+
+	// Same as `mblen`, but examines no more than the distance to the end of `s`.
+	@(link_name="PQmblenBounded")
+	mblen_bounded :: proc(s: cstring, encoding: Encoding) -> i32 ---
+
+	// Determines the display length of the multibyte encoded character at `s`.
+	dsplen :: proc(s: cstring, encoding: Encoding) -> i32 ---
 	
 	// Sets the client encoding.
 	@(link_name="PQsetClientEncoding")
@@ -1468,7 +1610,7 @@ foreign pq {
 	untrace :: proc(conn: Conn) ---
 
 
-/*----- [[Miscellaneous Functions; https://www.postgresql.org/docs/17/libpq-misc.html ]] -----*/
+/*----- [[Miscellaneous Functions; https://www.postgresql.org/docs/19/libpq-misc.html ]] -----*/
 	
 	// Frees memory allocated by libpq.
 	//
@@ -1520,7 +1662,7 @@ foreign pq {
 	// connection is copied into the `Result`. Also, if conn is not null, any event procedures registered
 	// in the connection are copied into the `Result`. (They do not get `PGEVT_RESULTCREATE` calls, but see `fire_result_create_events`.)
 	// Note that `clear` should eventually be called on the object, just as with a `Result` returned by libpq itself.
-	@(link_name="PQmakeEmptyPGResult")
+	@(link_name="PQmakeEmptyPGresult")
 	make_empty_result :: proc(conn: Conn, status: Exec_Status) -> Result ---
 	
 	// Fires a `PGEVT_RESULTCREATE` event for each event procedure registered in the `Result` object.
@@ -1576,14 +1718,26 @@ foreign pq {
 	@(link_name="PQlibVersion")
 	lib_version :: proc() -> i32 ---
 
+	// Returns true if libpq is thread-safe.
+	@(link_name="PQisthreadsafe")
+	is_threadsafe :: proc() -> b32 ---
+
+	// Registers a thread-locking callback for non-thread-safe libraries used by libpq.
+	// Returns the previously registered callback.
+	@(link_name="PQregisterThreadLock")
+	register_thread_lock :: proc(new_handler: Thread_Lock) -> Thread_Lock ---
+
+	// Returns the currently registered thread-locking callback.
+	@(link_name="PQgetThreadLock")
+	get_thread_lock :: proc() -> Thread_Lock ---
+
 	// Poll a connection's underlying socket descriptor received with `socket`.
 	//
-	// The primary use of this function is iterating through the connection sequence described in
-	// the documentation of `connect_start`.
+	// Returns `.Ready` (1) if ready, `.Timeout` (0) if timed out, or `.Error` (-1) on error.
 	//
-	// [[ More info; https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQSOCKETPOLL ]]
+	// [[ More info; https://www.postgresql.org/docs/19/libpq-connect.html#LIBPQ-PQSOCKETPOLL ]]
 	@(link_name="PQsocketPoll")
-	socket_poll :: proc(socket: i32, for_read: b32, for_write: b32, end_time: Usec_Time) -> b32 ---
+	socket_poll :: proc(socket: i32, for_read: b32, for_write: b32, end_time: Usec_Time) -> Socket_Poll_Result ---
 
 	// Retrieves the current time, expressed as the number of microseconds since the Unix epoch (that is, time_t times 1 million).
 	//
@@ -1592,7 +1746,7 @@ foreign pq {
 	get_current_time_usec :: proc() -> Usec_Time ---
 
 
-/*----- [[Notice Processing; https://www.postgresql.org/docs/17/libpq-notice-processing.html ]] -----*/
+/*----- [[Notice Processing; https://www.postgresql.org/docs/19/libpq-notice-processing.html ]] -----*/
 
 	// Notice and warning messages generated by the server are not returned by the query execution functions,
 	// since they do not imply failure of the query. Instead they are passed to a notice handling function,
@@ -1621,7 +1775,7 @@ foreign pq {
 	set_notice_processor :: proc(conn: Conn, processor: Notice_Processor, user: rawptr) -> Notice_Processor ---
 
 
-/*----- [[Event System; https://www.postgresql.org/docs/17/libpq-events.html ]] -----*/
+/*----- [[Event System; https://www.postgresql.org/docs/19/libpq-events.html ]] -----*/
 
 	// libpq's event system is designed to notify registered event handlers about interesting libpq events,
 	// such as the creation or destruction of `Conn` and `Result` objects.
